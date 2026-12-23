@@ -1,5 +1,6 @@
 #include "dbus_systemd.h"
 #include "unit_gen.h"
+#include "watch.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -173,6 +174,7 @@ int systemd_start_unit(const char *name, SystemdScope scope) {
     snprintf(unit_path, sizeof(unit_path), "%s%s.path", FIRE_UNIT_PREFIX, name);
 
     /* A deliberate (re)start gets a fresh crash limit; otherwise systemd refuses it */
+    watch_reset(name, scope);
     systemd_reset_failed(name, scope);
 
 #if defined(__linux__) && defined(HAVE_LIBSYSTEMD)
@@ -335,6 +337,7 @@ int systemd_restart_unit(const char *name, SystemdScope scope) {
 int systemd_restart_watch(const char *name, SystemdScope scope) {
     if (!name || !is_valid_name(name)) return -1;
     if (!unit_gen_has_watch(name, scope, NULL, 0)) return 0;
+    watch_reset(name, scope);
 
     char unit_path[128];
     char unit_helper[128];
@@ -352,6 +355,36 @@ int systemd_restart_watch(const char *name, SystemdScope scope) {
         exec_argv_silent(reset);
         return exec_argv_silent(argv);
     }
+}
+
+int systemd_stop_watch(const char *name, SystemdScope scope) {
+    if (!name || !is_valid_name(name)) return -1;
+    char unit_path[128];
+    snprintf(unit_path, sizeof(unit_path), "%s%s.path", FIRE_UNIT_PREFIX, name);
+    char *argv[] = {"systemctl", scope == SCOPE_USER ? "--user" : "--system", "stop", unit_path, NULL};
+    return exec_argv_silent(argv);
+}
+
+int systemd_restart_service_only(const char *name, SystemdScope scope) {
+    if (!name || !is_valid_name(name)) return -1;
+    char unit_svc[128];
+    snprintf(unit_svc, sizeof(unit_svc), "%s%s.service", FIRE_UNIT_PREFIX, name);
+    /* Restarts caused by file edits must not count towards the crash limit */
+    systemd_reset_failed(name, scope);
+    char *argv[] = {"systemctl", scope == SCOPE_USER ? "--user" : "--system", "restart", unit_svc, NULL};
+    return exec_argv_silent(argv);
+}
+
+uint64_t systemd_main_start_monotonic(const char *name, SystemdScope scope) {
+    if (!name || !is_valid_name(name)) return 0;
+    char unit_svc[128];
+    snprintf(unit_svc, sizeof(unit_svc), "%s%s.service", FIRE_UNIT_PREFIX, name);
+    char *argv[] = {"systemctl", scope == SCOPE_USER ? "--user" : "--system", "show", unit_svc,
+                    "-p", "ExecMainStartTimestampMonotonic", "--value", NULL};
+    char *output = exec_argv_output(argv);
+    uint64_t usec = output ? strtoull(output, NULL, 10) : 0;
+    free(output);
+    return usec;
 }
 
 int systemd_remove_watch(const char *name, SystemdScope scope) {

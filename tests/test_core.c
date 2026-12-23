@@ -3,6 +3,7 @@
 #include "unit_gen.h"
 #include "log_viewer.h"
 #include "updater.h"
+#include "watch.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -472,6 +473,59 @@ static void test_commands_and_status(void) {
     printf("PASS\n");
 }
 
+static void write_file(const char *path, const char *text) {
+    FILE *fp = fopen(path, "w");
+    assert(fp != NULL);
+    fputs(text, fp);
+    fclose(fp);
+}
+
+static void test_watch_and_checksum(void) {
+    printf("[TEST] Testing ignore_watch, change detection and checksums... ");
+    AppService app;
+    memset(&app, 0, sizeof(app));
+    assert(unit_gen_add_ignore(&app, "./data/", 7) == 0);
+    assert(unit_gen_add_ignore(&app, "*.csv", 5) == 0);
+    assert(unit_gen_add_ignore(&app, "", 0) != 0);
+    assert(unit_gen_add_ignore(&app, "a\nb", 3) != 0);
+    assert(strcmp(app.ignore_watch, "data\n*.csv\n") == 0);
+    assert(watch_is_ignored(app.ignore_watch, "src/data"));
+    assert(watch_is_ignored(app.ignore_watch, "x.csv"));
+    assert(watch_is_ignored("src/gen*\n", "src/gen.js") && !watch_is_ignored("src/gen*\n", "lib/gen.js"));
+    assert(watch_is_ignored("", "app.log") && !watch_is_ignored("", "login.js"));
+
+    char dir[] = "./fdash_test_XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+    char js[128], log[128], sub[128], nested[160], hit[256] = "";
+    snprintf(js, sizeof(js), "%s/a.js", dir);
+    snprintf(log, sizeof(log), "%s/a.log", dir);
+    snprintf(sub, sizeof(sub), "%s/data", dir);
+    snprintf(nested, sizeof(nested), "%s/b.js", sub);
+    mkdir(sub, 0755);
+    write_file(log, "x");
+    write_file(nested, "x");
+    assert(!watch_find_change(dir, "data\n", 0, hit, sizeof(hit)));
+    assert(watch_find_change(dir, "", 0, hit, sizeof(hit)) && strcmp(hit, nested) == 0);
+    write_file(js, "abc");
+    assert(watch_find_change(dir, "data\n", 0, hit, sizeof(hit)) && strcmp(hit, js) == 0);
+    assert(!watch_find_change(dir, "", ((int64_t)time(NULL) + 5) * 1000000000, hit, sizeof(hit)));
+
+    assert(updater_verify_sha256(js, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  a.js\n") == 0);
+    assert(updater_verify_sha256(js, "0a7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  a.js\n") != 0);
+    assert(updater_verify_sha256(js, "") != 0);
+    unlink(js); unlink(log); unlink(nested); rmdir(sub); rmdir(dir);
+
+    snprintf(app.name, sizeof(app.name), "test-ignore");
+    snprintf(app.watch, sizeof(app.watch), "/tmp/100%%/x");
+    char err[256], got[MAX_IGNORE_LEN], root[MAX_PATH_LEN];
+    assert(unit_gen_create_path(&app, err, sizeof(err)) == 0);
+    unit_gen_read_ignores(app.name, SCOPE_USER, got, sizeof(got));
+    assert(strcmp(got, app.ignore_watch) == 0);
+    assert(unit_gen_has_watch(app.name, SCOPE_USER, root, sizeof(root)) && strcmp(root, app.watch) == 0);
+    unit_gen_delete(app.name, SCOPE_USER, NULL, 0);
+    printf("PASS\n");
+}
+
 int main(void) {
     printf("--- Running fire-dash Core Tests ---\n");
     test_is_valid_name();
@@ -485,6 +539,7 @@ int main(void) {
     test_updater();
     test_resource_limits();
     test_commands_and_status();
+    test_watch_and_checksum();
     printf("All fire-dash tests passed successfully!\n");
     return 0;
 }

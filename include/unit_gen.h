@@ -21,7 +21,18 @@ bool unit_gen_exists(const char *name, SystemdScope scope);
 /* Writes fire-<name>.service file. app->script is the command exactly as typed. */
 int unit_gen_create_service(const AppService *app, char *err_buf, size_t err_len);
 
-/* Writes fire-<name>.path file if watch path is defined */
+/* Decides which user a --system app runs as: the configured user, else the sudo user, else the
+ * owner of the working directory, else root. Returns -1 if the user does not exist. */
+int unit_gen_resolve_user(const AppService *app, char *out, size_t out_len);
+
+/* Adds an ignore_watch pattern ("./logs/" becomes "logs"). Returns -1 if it is invalid or the list is full. */
+int unit_gen_add_ignore(AppService *app, const char *pattern, size_t len);
+
+/* Reads back the ignore_watch patterns of a registered app */
+void unit_gen_read_ignores(const char *name, SystemdScope scope, char *out, size_t out_len);
+
+/* Writes fire-<name>.path file if watch path is defined. Returns 1 if the folder has more
+ * subfolders than can be watched. */
 int unit_gen_create_path(const AppService *app, char *err_buf, size_t err_len);
 
 /* Writes companion fire-<name>-restart.service oneshot unit for watch mode */

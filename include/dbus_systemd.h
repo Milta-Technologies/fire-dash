@@ -23,6 +23,15 @@ int systemd_reset_failed(const char *name, SystemdScope scope);
 /* (Re)starts the app's .path unit so it picks up changed watch paths. No-op without a watch. */
 int systemd_restart_watch(const char *name, SystemdScope scope);
 
+/* Stops the app's .path unit until the app is started again */
+int systemd_stop_watch(const char *name, SystemdScope scope);
+
+/* Restart triggered by a file change: leaves the watch unit alone */
+int systemd_restart_service_only(const char *name, SystemdScope scope);
+
+/* When the app's current process started, in microseconds of CLOCK_MONOTONIC. 0 if unknown. */
+uint64_t systemd_main_start_monotonic(const char *name, SystemdScope scope);
+
 /* Stops and disables the app's .path unit */
 int systemd_remove_watch(const char *name, SystemdScope scope);
 

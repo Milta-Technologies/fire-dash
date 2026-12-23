@@ -103,6 +103,7 @@ fdash start "node server.js" --name api --cwd /var/www/api
 fdash start "python3 bot.py" --name discord-bot --watch ./src
 
 # Target system scope (/etc/systemd/system) instead of user scope
+# Runs as you (the sudo user), or as the folder's owner from a root login. Override with --run-as
 sudo fdash start "node prod.js" --name prod-api --system
 ```
 
@@ -143,7 +144,10 @@ Build before starting (`npm run build && fdash start`), not inside `script`: any
 | `max_memory` (or `max_memory_restart`) | `--max-memory 500M` | no limit | Hard limit including child processes. The app is killed and restarted above it. Needs cgroup v2. |
 | `max_restarts` | `--max-restarts 30` | `30` | Give up and show `failed` if the app keeps dying within about 30 seconds of starting. `0` = never give up. |
 | `autorestart` | `--no-autorestart` | `true` | Set to `false` for scripts that should run once. |
+| `ignore_watch` | `--ignore-watch "data,*.csv"` | logs, databases, pid files | Files and folders in the watched folder that must not cause a restart. In the config: `["data", "*.csv"]`. |
 | `restart_max_delay` | `--restart-max-delay 60` | off | Grow the delay between restarts up to this many seconds. Needs systemd 254+, ignored on older versions. |
+
+Watch mode restarts the app about a second after a file changes. If an app keeps changing its own watched files, fdash stops watching after 12 restarts in a minute; the log names the file to add to `ignore_watch`. Up to 100 subfolders are watched per app. Deleting a file does not trigger a restart.
 
 `fdash start` or `fdash restart` gives an app that was stopped by `max_restarts` a fresh set of attempts.
 
@@ -178,8 +182,8 @@ fdash ls
 
 # Status: active, starting, restarting (just died, trying again), crash-loop (keeps dying),
 #         failed (gave up), stopping, stopped
-# Watch:  active, failed (stopped by systemd, usually because the app writes into the
-#         watched folder), off
+# Watch:  active, failed (stopped by systemd), off (app stopped, or it kept changing its
+#         own watched files)
 
 # Stream logs in terminal
 fdash logs api-service -f
@@ -203,6 +207,8 @@ fdash upgrade
 # Pin or install an explicit version
 fdash update 1.1.0
 ```
+Every update is checked against its published SHA-256 checksum before it is installed.
+
 When running the interactive TUI dashboard, `fdash` automatically checks for new releases in the background (cached for 6 hours with zero startup delay). If a newer version is published, a golden `✨ vX.X.X AVAILABLE [U]` badge appears in the header. Pressing `U` brings up an interactive confirmation prompt `[y/n/Esc]` to upgrade and restart immediately!
 
 ---
@@ -213,7 +219,14 @@ When running the interactive TUI dashboard, `fdash` automatically checks for new
 - **`src/unit_gen.c`**: Generates standard INI `fire-<name>.service`, `fire-<name>.path`, and restart companion units in `~/.config/systemd/user/` or `/etc/systemd/system/`. Isolates environment variables in `0600` `.env` files and applies process sandboxing for `--system`.
 - **`src/dbus_systemd.c`**: Direct D-Bus (`sd-bus`) communication and safe argument-vector `systemctl` interface (zero shell invocation), querying unit active states, restart counters, and `/proc/<pid>/` memory metrics.
 - **`src/log_viewer.c`**: Ring-buffered journal log streamer with non-blocking pipes, search indexing, and auto-scroll handling.
+- **`src/watch.c`**: The check run by each `.path` trigger: skips ignored files and restarts the app only for real changes.
 - **`src/config.c` & `src/cJSON.c`**: Embedded lightweight JSON parser for config files.
+
+### Tests
+```bash
+make test          # unit tests
+make integration   # full scenarios against real systemd in throwaway Docker containers
+```
 
 ---
 

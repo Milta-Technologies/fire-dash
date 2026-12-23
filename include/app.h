@@ -15,6 +15,7 @@
 #define MAX_PATH_LEN 1024
 #define MAX_CMD_LEN 2048
 #define MAX_ENV_VARS 128
+#define MAX_IGNORE_LEN 2048
 #define DEFAULT_RESTART_SEC 2
 #define DEFAULT_MAX_RESTARTS 30
 #define MAX_RESTART_SETTING 100000
@@ -56,6 +57,7 @@ typedef struct {
     EnvVar envs[MAX_ENV_VARS];
     int env_count;
     char watch[MAX_PATH_LEN];
+    char ignore_watch[MAX_IGNORE_LEN]; /* Newline separated patterns */
     int restart_sec;
     int restart_max_delay;   /* Seconds; >0 enables growing restart delays (systemd 254+) */
     int max_restarts;        /* 0 = DEFAULT_MAX_RESTARTS, <0 = never give up */

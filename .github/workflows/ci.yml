@@ -44,6 +44,21 @@ jobs:
           ./bin/fdash --help
           ./bin/fdash list
 
+  integration:
+    name: Real systemd (${{ matrix.base }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        base: [ "debian:12", "ubuntu:24.04" ]
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Run scenarios
+        run: ./tests/integration/run.sh "${{ matrix.base }}"
+
   sanitizers:
     name: AddressSanitizer & UBSan
     runs-on: ubuntu-latest

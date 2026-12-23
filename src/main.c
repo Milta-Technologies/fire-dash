@@ -4,6 +4,7 @@
 #include "config.h"
 #include "updater.h"
 #include "tui.h"
+#include "watch.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,6 +37,8 @@ static void print_usage(const char *prog) {
     printf("\033[1mSTART OPTIONS:\033[0m\n");
     printf("  \033[38;5;214m--name, -n <name>\033[0m         Custom name for the process\n");
     printf("  \033[38;5;214m--watch, -w <path>\033[0m        Auto-restart on file change via systemd .path unit\n");
+    printf("  \033[38;5;214m--ignore-watch <a,b>\033[0m     Files or folders that must not cause a restart, e.g. \"data,*.csv\"\n");
+    printf("  \033[38;5;214m--run-as <user>\033[0m          User a --system app runs as (default: you, or the folder's owner)\n");
     printf("  \033[38;5;214m--cwd, -c <path>\033[0m          Working directory for the process\n");
     printf("  \033[38;5;214m--restart-sec <sec>\033[0m       Restart delay in seconds (default: 2)\n");
     printf("  \033[38;5;214m--restart-max-delay <sec>\033[0m Grow the restart delay up to this value (systemd 254+)\n");
@@ -116,6 +119,19 @@ static int start_single_app(const AppService *app, SystemdScope scope) {
         return -1;
     }
 
+    if (scope == SCOPE_SYSTEM) {
+        char run_as[64];
+        if (unit_gen_resolve_user(app, run_as, sizeof(run_as)) != 0) {
+            printf("  \033[31;1mFAILED\033[0m to start %s: user '%s' does not exist\n", app->name, app->user);
+            return -1;
+        }
+        printf("  Runs as user \033[1m%s\033[0m%s\n", run_as,
+               app->user[0] ? "" : " (change with --run-as <user> or \"user\" in the config)");
+        if (!app->user[0] && strcmp(run_as, "root") == 0) {
+            printf("  \033[33;1mWarning:\033[0m as root, a bug in this app can damage the whole server. Prefer a normal user.\n");
+        }
+    }
+
     char *before = unit_gen_snapshot(app->name, scope);
     ProcessInfo info;
     bool was_running = before && systemd_get_unit_status(app->name, scope, &info) == 0 &&
@@ -138,10 +154,14 @@ static int start_single_app(const AppService *app, SystemdScope scope) {
     if (app->watch[0]) {
         printf("  Deploying watch trigger \033[1m%s%s.path\033[0m (%s)... ",
                FIRE_UNIT_PREFIX, app->name, app->watch);
-        if (unit_gen_create_path(app, err_buf, sizeof(err_buf)) != 0) {
+        int path_res = unit_gen_create_path(app, err_buf, sizeof(err_buf));
+        if (path_res < 0) {
             printf("\033[31;1mFAILED\033[0m (%s)\n", err_buf);
         } else {
             printf("\033[32mOK\033[0m\n");
+        }
+        if (path_res == 1) {
+            printf("  \033[33;1mWarning:\033[0m too many folders, only some are watched. Watch a smaller folder or use ignore_watch.\n");
         }
     } else if (unit_gen_has_watch(app->name, scope, NULL, 0)) {
         printf("  Removing old watch trigger... ");
@@ -316,6 +336,8 @@ static int cmd_start(int argc, char **argv, SystemdScope scope) {
     char max_memory[32] = "";
     char target[MAX_CMD_LEN] = "";
     bool auto_yes = false;
+    AppService app;
+    memset(&app, 0, sizeof(app));
 
     /* Parse start specific options */
     for (int i = 0; i < argc; i++) {
@@ -334,6 +356,16 @@ static int cmd_start(int argc, char **argv, SystemdScope scope) {
             if (i + 1 < argc) strncpy(run_user, argv[++i], sizeof(run_user) - 1);
         } else if (strcmp(argv[i], "--restart-sec") == 0) {
             if (i + 1 < argc) restart_sec = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--ignore-watch") == 0) {
+            const char *p = i + 1 < argc ? argv[++i] : "";
+            do {
+                size_t len = strcspn(p, ",");
+                if (unit_gen_add_ignore(&app, p, len) != 0) {
+                    fprintf(stderr, "\033[31;1mError:\033[0m --ignore-watch needs names or patterns, e.g. \"data,*.csv\"\n");
+                    return 1;
+                }
+                p += len;
+            } while (*p++ == ',');
         } else if (strcmp(argv[i], "--restart-max-delay") == 0) {
             if (i + 1 >= argc || !parse_count(argv[++i], &restart_max_delay)) {
                 fprintf(stderr, "\033[31;1mError:\033[0m --restart-max-delay needs a number of seconds\n");
@@ -441,8 +473,6 @@ static int cmd_start(int argc, char **argv, SystemdScope scope) {
     }
 
     /* Target is a direct script or command */
-    AppService app;
-    memset(&app, 0, sizeof(app));
     app.scope = scope;
     app.restart_sec = restart_sec;
     app.restart_max_delay = restart_max_delay;
@@ -732,7 +762,7 @@ static int cmd_logs(int argc, char **argv, SystemdScope scope) {
 
 static int cmd_update(int argc, char **argv) {
     const char *ver = (argc > 0 && argv[0] && argv[0][0]) ? argv[0] : NULL;
-    return updater_self_update(ver);
+    return updater_self_update(ver) == 0 ? 0 : 1;
 }
 
 int main(int argc, char **argv) {
@@ -773,6 +803,9 @@ int main(int argc, char **argv) {
     /* Default with no subcommands: Launch interactive TUI */
     if (filtered_count == 0 || strcmp(filtered_args[0], "monit") == 0) {
         free(filtered_args);
+        if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
+            return cmd_list(scope); /* no terminal to draw on, e.g. in a script */
+        }
         return tui_run(scope);
     }
 
@@ -794,6 +827,8 @@ int main(int argc, char **argv) {
         res = cmd_list(scope);
     } else if (strcmp(subcmd, "logs") == 0 || strcmp(subcmd, "log") == 0) {
         res = cmd_logs(filtered_count - 1, &filtered_args[1], scope);
+    } else if (strcmp(subcmd, "_watch-check") == 0 && filtered_count > 1) {
+        res = watch_run_check(filtered_args[1], scope); /* internal: run by fire-<name>-restart.service */
     } else if (strcmp(subcmd, "save") == 0) {
         res = cmd_save(scope);
     } else if (strcmp(subcmd, "update") == 0 || strcmp(subcmd, "upgrade") == 0) {

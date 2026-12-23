@@ -133,6 +133,23 @@ static int parse_app_item(cJSON *item, SystemdScope default_scope, AppService *a
         }
     }
 
+    cJSON *ignore_item = cJSON_GetObjectItemCaseSensitive(item, "ignore_watch");
+    if (ignore_item) {
+        cJSON *entry = cJSON_IsArray(ignore_item) ? ignore_item->child : ignore_item;
+        for (; entry; entry = cJSON_IsArray(ignore_item) ? entry->next : NULL) {
+            if (!cJSON_IsString(entry) ||
+                unit_gen_add_ignore(app, entry->valuestring, strlen(entry->valuestring)) != 0) {
+                if (err_buf) snprintf(err_buf, err_len, "App '%s': 'ignore_watch' must be a list of names or patterns", app->name);
+                return -1;
+            }
+        }
+    }
+
+    cJSON *user_item = cJSON_GetObjectItemCaseSensitive(item, "user");
+    if (user_item && cJSON_IsString(user_item)) {
+        snprintf(app->user, sizeof(app->user), "%s", user_item->valuestring);
+    }
+
     cJSON *restart_sec_item = cJSON_GetObjectItemCaseSensitive(item, "restart_sec");
     if (!restart_sec_item) {
         restart_sec_item = cJSON_GetObjectItemCaseSensitive(item, "restart_delay");

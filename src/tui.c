@@ -14,6 +14,7 @@
 #include <sys/wait.h>
 #include <poll.h>
 #include <ctype.h>
+#include <errno.h>
 #include <stdarg.h>
 
 static struct termios orig_termios;
@@ -845,8 +846,11 @@ int tui_run(SystemdScope scope) {
     enable_raw_mode();
     update_window_size(&state);
 
-    /* Check for background update check (cached for 6 hrs) */
-    updater_check_version(state.update_version, sizeof(state.update_version), &state.has_update, false);
+    /* Look for updates in the background (cached for 6 hrs) so a slow network cannot delay startup */
+    pid_t update_pid = 0;
+    if (!updater_read_cache(state.update_version, sizeof(state.update_version), &state.has_update)) {
+        update_pid = updater_refresh_in_background();
+    }
 
     ProcessInfo *apps = NULL;
     int app_count = 0;
@@ -884,6 +888,10 @@ int tui_run(SystemdScope scope) {
         /* Refresh app list & process info every ~1 second */
         if (now - last_systemd_refresh >= 1) {
             last_systemd_refresh = now;
+            if (update_pid > 0 && waitpid(update_pid, NULL, WNOHANG) != 0) {
+                update_pid = 0;
+                updater_read_cache(state.update_version, sizeof(state.update_version), &state.has_update);
+            }
             systemd_free_list(apps, app_count);
             apps = NULL;
             app_count = 0;
@@ -931,10 +939,14 @@ int tui_run(SystemdScope scope) {
 
         /* Wait for input with 100ms timeout for snappy responsiveness */
         int poll_res = poll(&pfd, 1, 100);
-        if (poll_res > 0 && (pfd.revents & POLLIN)) {
+        if (poll_res > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
             needs_render = true;
             char c;
-            if (read(STDIN_FILENO, &c, 1) > 0) {
+            ssize_t got = read(STDIN_FILENO, &c, 1);
+            if (got == 0 || (got < 0 && errno != EINTR && errno != EAGAIN)) {
+                state.should_quit = true; /* the terminal is gone */
+            }
+            if (got > 0) {
                 int total_items = app_count + 1;
                 LogViewer *lv = &state.log_viewer;
 

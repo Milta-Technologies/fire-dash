@@ -81,14 +81,23 @@ trap 'rm -rf "${TMP_DIR}"' EXIT
 TMP_BIN="${TMP_DIR}/fdash"
 echo -e "Downloading ${COLOR_BOLD}${BINARY_NAME}${COLOR_RESET}..."
 if ! curl -fSL --progress-bar -o "${TMP_BIN}" "${DOWNLOAD_URL}"; then
-    # Fallback to latest tag download if explicit tag failed
-    LATEST_URL="https://github.com/${REPO}/releases/latest/download/${BINARY_NAME}"
-    echo "Retrying download from latest release..."
-    if ! curl -fSL --progress-bar -o "${TMP_BIN}" "${LATEST_URL}"; then
-        echo -e "${COLOR_RED}Error: Failed to download binary from ${DOWNLOAD_URL}${COLOR_RESET}" >&2
-        exit 1
-    fi
+    echo -e "${COLOR_RED}Error: Failed to download ${DOWNLOAD_URL}${COLOR_RESET}" >&2
+    echo "If v${VERSION} was only just released, try again in a few minutes." >&2
+    exit 1
 fi
+
+# Verify the published SHA-256 checksum
+EXPECTED="$(curl -fsSL --max-time 20 "${DOWNLOAD_URL}.sha256" | cut -d' ' -f1 || true)"
+if command -v sha256sum >/dev/null 2>&1; then
+    ACTUAL="$(sha256sum "${TMP_BIN}" | cut -d' ' -f1)"
+else
+    ACTUAL="$(shasum -a 256 "${TMP_BIN}" | cut -d' ' -f1)"
+fi
+if [ -z "${EXPECTED}" ] || [ "${EXPECTED}" != "${ACTUAL}" ]; then
+    echo -e "${COLOR_RED}Error: The download does not match its published checksum. Nothing was installed.${COLOR_RESET}" >&2
+    exit 1
+fi
+echo "Checksum verified."
 
 chmod +x "${TMP_BIN}"
 
