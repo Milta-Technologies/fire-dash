@@ -340,7 +340,8 @@ int updater_self_update(const char *target_version) {
 
     printf("⬇ Downloading update from GitHub Releases...\n");
     fflush(stdout);
-    char *dl_argv[] = {"curl", "-fSL", "--progress-bar", "-o", tmp_path, download_url, NULL};
+    char *dl_argv[] = {"curl", "-fSL", "--connect-timeout", "10", "--speed-limit", "1000", "--speed-time", "15",
+                       "--retry", "2", "--progress-bar", "-o", tmp_path, download_url, NULL};
     if (run_command(dl_argv, NULL, 0) != 0) {
         unlink(tmp_path);
         fprintf(stderr, "\n\033[31;1mError:\033[0m Failed to download:\n  %s\n", download_url);

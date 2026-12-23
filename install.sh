@@ -80,7 +80,7 @@ trap 'rm -rf "${TMP_DIR}"' EXIT
 
 TMP_BIN="${TMP_DIR}/fdash"
 echo -e "Downloading ${COLOR_BOLD}${BINARY_NAME}${COLOR_RESET}..."
-if ! curl -fSL --progress-bar -o "${TMP_BIN}" "${DOWNLOAD_URL}"; then
+if ! curl -fSL --connect-timeout 10 --speed-limit 1000 --speed-time 15 --retry 2 --progress-bar -o "${TMP_BIN}" "${DOWNLOAD_URL}"; then
     echo -e "${COLOR_RED}Error: Failed to download ${DOWNLOAD_URL}${COLOR_RESET}" >&2
     echo "If v${VERSION} was only just released, try again in a few minutes." >&2
     exit 1
