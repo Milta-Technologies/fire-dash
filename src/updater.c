@@ -10,6 +10,8 @@
 #include <sys/utsname.h>
 #include <errno.h>
 #include <time.h>
+#include <fcntl.h>
+#include <sys/wait.h>
 
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
@@ -92,6 +94,8 @@ static void get_cache_path(char *out, size_t max_len) {
     } else {
         const char *home = getenv("HOME");
         if (home && *home) {
+            snprintf(out, max_len, "%s/.cache", home);
+            mkdir(out, 0755);
             snprintf(out, max_len, "%s/.cache/fdash", home);
         } else {
             snprintf(out, max_len, "/tmp/fdash_cache_%d", (int)getuid());
@@ -102,35 +106,106 @@ static void get_cache_path(char *out, size_t max_len) {
     snprintf(out + len, max_len - len, "/version_cache");
 }
 
+bool updater_read_cache(char *out_ver, size_t max_len, bool *out_has_update) {
+    char cache_file[MAX_PATH_LEN];
+    get_cache_path(cache_file, sizeof(cache_file));
+    *out_has_update = false;
+    out_ver[0] = '\0';
+
+    FILE *cfp = fopen(cache_file, "r");
+    if (!cfp) return false;
+    long cached_time = 0;
+    char cached_ver[64] = {0};
+    int fields = fscanf(cfp, "%ld %63s", &cached_time, cached_ver);
+    fclose(cfp);
+    if (fields != 2) return false;
+
+    snprintf(out_ver, max_len, "%s", cached_ver);
+    *out_has_update = updater_is_newer(cached_ver, FIRE_VERSION);
+    long now = (long)time(NULL);
+    return now >= cached_time && now - cached_time < 6 * 3600;
+}
+
+pid_t updater_refresh_in_background(void) {
+    pid_t pid = fork();
+    if (pid != 0) return pid;
+
+    int devnull = open("/dev/null", O_RDWR);
+    if (devnull >= 0) {
+        dup2(devnull, STDIN_FILENO);
+        dup2(devnull, STDOUT_FILENO);
+        dup2(devnull, STDERR_FILENO);
+    }
+    char ver[64];
+    bool has_update;
+    updater_check_version(ver, sizeof(ver), &has_update, true);
+    _exit(0);
+}
+
+/* Runs a command without a shell. If out is given, captures stdout into it. Returns the exit code. */
+static int run_command(char *const argv[], char *out, size_t out_len) {
+    int fds[2] = {-1, -1};
+    if (out && pipe(fds) != 0) return -1;
+    pid_t pid = fork();
+    if (pid < 0) {
+        if (out) {
+            close(fds[0]);
+            close(fds[1]);
+        }
+        return -1;
+    }
+    if (pid == 0) {
+        if (out) {
+            dup2(fds[1], STDOUT_FILENO);
+            close(fds[0]);
+            close(fds[1]);
+        }
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    if (out) {
+        close(fds[1]);
+        size_t len = 0;
+        char chunk[512];
+        ssize_t n;
+        while ((n = read(fds[0], chunk, sizeof(chunk))) > 0) {
+            size_t room = out_len - 1 - len;
+            size_t take = (size_t)n < room ? (size_t)n : room;
+            memcpy(out + len, chunk, take);
+            len += take;
+        }
+        out[len] = '\0';
+        close(fds[0]);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0) return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static bool is_sha256(const char *s) {
+    return strspn(s, "0123456789abcdefABCDEF") == 64;
+}
+
+int updater_verify_sha256(const char *path, const char *checksum_text) {
+    char actual[512] = "";
+    char *linux_argv[] = {"sha256sum", "--", (char *)path, NULL};
+    char *mac_argv[] = {"shasum", "-a", "256", "--", (char *)path, NULL};
+    if (!is_sha256(checksum_text)) return -1;
+    if (run_command(linux_argv, actual, sizeof(actual)) != 0 &&
+        run_command(mac_argv, actual, sizeof(actual)) != 0) return -1;
+    const char *hash = actual[0] == '\\' ? actual + 1 : actual; /* sha256sum marks odd file names */
+    return is_sha256(hash) && strncasecmp(hash, checksum_text, 64) == 0 ? 0 : -1;
+}
+
 int updater_check_version(char *out_ver, size_t max_len, bool *out_has_update, bool force) {
     if (!out_ver || max_len == 0 || !out_has_update) return -1;
+    if (!force && updater_read_cache(out_ver, max_len, out_has_update)) return 0;
     *out_has_update = false;
     out_ver[0] = '\0';
 
     char cache_file[MAX_PATH_LEN];
     get_cache_path(cache_file, sizeof(cache_file));
-
     time_t now = time(NULL);
-
-    /* Check cached version if not forced */
-    if (!force) {
-        FILE *cfp = fopen(cache_file, "r");
-        if (cfp) {
-            long c_time = 0;
-            char cached_ver[64] = {0};
-            if (fscanf(cfp, "%ld %63s", &c_time, cached_ver) == 2) {
-                time_t cached_time = (time_t)c_time;
-                fclose(cfp);
-                if (now >= cached_time && (now - cached_time) < (6 * 3600)) {
-                    snprintf(out_ver, max_len, "%s", cached_ver);
-                    *out_has_update = updater_is_newer(cached_ver, FIRE_VERSION);
-                    return 0;
-                }
-            } else {
-                fclose(cfp);
-            }
-        }
-    }
 
     /* Fast check: fetch raw VERSION file from main branch (uses no GitHub API quota) */
     char cmd[512];
@@ -232,7 +307,25 @@ int updater_self_update(const char *target_version) {
         target_version = check_ver;
     }
 
-    printf("📦 New version found: \033[38;5;214;1mv%s\033[0m (current: v%s)\n", target_version, FIRE_VERSION);
+    if (*target_version == 'v' || *target_version == 'V') target_version++;
+    size_t ver_len = strlen(target_version);
+    if (ver_len == 0 || ver_len > 40 ||
+        strspn(target_version, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-") != ver_len) {
+        fprintf(stderr, "\033[31;1mError:\033[0m '%s' is not a version number.\n", target_version);
+        return -1;
+    }
+
+    char self_dir[MAX_PATH_LEN];
+    snprintf(self_dir, sizeof(self_dir), "%s", self_path);
+    char *slash = strrchr(self_dir, '/');
+    if (slash) slash[slash == self_dir ? 1 : 0] = '\0';
+    if (access(self_dir, W_OK) != 0) {
+        fprintf(stderr, "\033[31;1mPermission Denied:\033[0m Cannot write to '%s'. Run:\n\n", self_dir);
+        fprintf(stderr, "  \033[1msudo fdash update\033[0m\n\n");
+        return -1;
+    }
+
+    printf("📦 Installing version: \033[38;5;214;1mv%s\033[0m (current: v%s)\n", target_version, FIRE_VERSION);
     printf("   Platform: \033[38;5;51m%s-%s\033[0m\n", os, arch);
     printf("   Target:   \033[38;5;244m%s\033[0m\n\n", self_path);
 
@@ -246,32 +339,35 @@ int updater_self_update(const char *target_version) {
     snprintf(tmp_path, sizeof(tmp_path), "%s.new.%d", self_path, (int)getpid());
 
     printf("⬇ Downloading update from GitHub Releases...\n");
-    char dl_cmd[1024];
-    snprintf(dl_cmd, sizeof(dl_cmd),
-             "curl -fSL --progress-bar -o \"%s\" \"%s\"",
-             tmp_path, download_url);
-
-    int dl_status = system(dl_cmd);
-    if (dl_status != 0 || access(tmp_path, F_OK) != 0) {
-        /* Fallback: try latest release download */
-        snprintf(download_url, sizeof(download_url),
-                 "https://github.com/%s/%s/releases/latest/download/fdash-%s-%s",
-                 FIRE_REPO_OWNER, FIRE_REPO_NAME, os, arch);
-        snprintf(dl_cmd, sizeof(dl_cmd),
-                 "curl -fSL --progress-bar -o \"%s\" \"%s\"",
-                 tmp_path, download_url);
-        dl_status = system(dl_cmd);
-    }
-
-    if (dl_status != 0 || access(tmp_path, F_OK) != 0) {
+    fflush(stdout);
+    char *dl_argv[] = {"curl", "-fSL", "--connect-timeout", "10", "--speed-limit", "1000", "--speed-time", "15",
+                       "--retry", "2", "--progress-bar", "-o", tmp_path, download_url, NULL};
+    if (run_command(dl_argv, NULL, 0) != 0) {
         unlink(tmp_path);
-        fprintf(stderr, "\n\033[31;1mError:\033[0m Failed to download binary asset from:\n  %s\n", download_url);
-        fprintf(stderr, "Ensure the release asset 'fdash-%s-%s' exists on GitHub.\n", os, arch);
+        fprintf(stderr, "\n\033[31;1mError:\033[0m Failed to download:\n  %s\n", download_url);
+        fprintf(stderr, "Check your connection. If v%s was only just released, try again in a few minutes.\n", target_version);
         return -1;
     }
 
-    /* Set executable permissions */
+    char sum_url[600];
+    char checksum[512] = "";
+    snprintf(sum_url, sizeof(sum_url), "%s.sha256", download_url);
+    char *sum_argv[] = {"curl", "-fsSL", "--max-time", "20", sum_url, NULL};
+    if (run_command(sum_argv, checksum, sizeof(checksum)) != 0 || updater_verify_sha256(tmp_path, checksum) != 0) {
+        unlink(tmp_path);
+        fprintf(stderr, "\n\033[31;1mError:\033[0m The download does not match its published checksum. Nothing was changed.\n");
+        return -1;
+    }
+    printf("🔒 Checksum verified\n");
+
     chmod(tmp_path, 0755);
+    char version_out[128];
+    char *smoke_argv[] = {tmp_path, "--version", NULL};
+    if (run_command(smoke_argv, version_out, sizeof(version_out)) != 0) {
+        unlink(tmp_path);
+        fprintf(stderr, "\n\033[31;1mError:\033[0m The new version does not run on this system. Nothing was changed.\n");
+        return -1;
+    }
 
     /* Atomically replace current binary */
     if (rename(tmp_path, self_path) != 0) {

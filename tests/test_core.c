@@ -3,6 +3,7 @@
 #include "unit_gen.h"
 #include "log_viewer.h"
 #include "updater.h"
+#include "watch.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -367,6 +368,164 @@ static void test_updater(void) {
     printf("PASS\n");
 }
 
+static void test_resource_limits(void) {
+    printf("[TEST] Testing restart limits, memory limits and change detection... ");
+    char mem[32];
+    assert(parse_memory_limit("300M", mem, sizeof(mem)) == 0 && strcmp(mem, "314572800") == 0);
+    assert(parse_memory_limit("1.5gb", mem, sizeof(mem)) == 0 && strcmp(mem, "1610612736") == 0);
+    assert(parse_memory_limit("2097152", mem, sizeof(mem)) == 0 && strcmp(mem, "2097152") == 0);
+    assert(parse_memory_limit("300", mem, sizeof(mem)) != 0);
+    assert(parse_memory_limit("300X", mem, sizeof(mem)) != 0);
+    assert(parse_memory_limit("-5G", mem, sizeof(mem)) != 0);
+    assert(parse_memory_limit("", mem, sizeof(mem)) != 0);
+
+    AppService app;
+    char err[256];
+    memset(&app, 0, sizeof(app));
+    snprintf(app.name, sizeof(app.name), "test-limits");
+    snprintf(app.script, sizeof(app.script), "/bin/sleep 1");
+    app.env_count = 1;
+    snprintf(app.envs[0].key, sizeof(app.envs[0].key), "K");
+    snprintf(app.envs[0].value, sizeof(app.envs[0].value), "v1");
+
+    /* Defaults: 30 restarts, no memory limit */
+    assert(unit_gen_create_service(&app, err, sizeof(err)) == 0);
+    char *a = unit_gen_snapshot(app.name, SCOPE_USER);
+    assert(a && strstr(a, "StartLimitBurst=31\n") && strstr(a, "StartLimitIntervalSec=992\n"));
+    assert(strstr(a, "Restart=always\n") && !strstr(a, "MemoryMax=") && !strstr(a, "RestartSteps="));
+    assert(strstr(a, "K=\"v1\"\n"));
+
+    /* Same input gives the same snapshot; an env-only change is detected */
+    assert(unit_gen_create_service(&app, err, sizeof(err)) == 0);
+    char *b = unit_gen_snapshot(app.name, SCOPE_USER);
+    assert(b && strcmp(a, b) == 0);
+    free(b);
+    snprintf(app.envs[0].value, sizeof(app.envs[0].value), "v2");
+    assert(unit_gen_create_service(&app, err, sizeof(err)) == 0);
+    b = unit_gen_snapshot(app.name, SCOPE_USER);
+    assert(b && strcmp(a, b) != 0);
+    free(a);
+    free(b);
+
+    /* Everything overridden, and removing env drops the secrets file */
+    app.env_count = 0;
+    app.max_restarts = -1;
+    app.no_autorestart = true;
+    app.restart_max_delay = 60;
+    snprintf(app.max_memory, sizeof(app.max_memory), "314572800");
+    assert(unit_gen_create_service(&app, err, sizeof(err)) == 0);
+    a = unit_gen_snapshot(app.name, SCOPE_USER);
+    assert(a && strstr(a, "StartLimitIntervalSec=0\n") && strstr(a, "Restart=no\n"));
+    assert(strstr(a, "RestartMaxDelaySec=60\n") && strstr(a, "MemoryMax=314572800\n"));
+    assert(!strstr(a, "K=v"));
+    free(a);
+
+    unit_gen_delete(app.name, SCOPE_USER, NULL, 0);
+    assert(unit_gen_snapshot(app.name, SCOPE_USER) == NULL);
+    printf("PASS\n");
+}
+
+static void expect_exec(const char *script, const char *expected_line) {
+    AppService app;
+    char err[256];
+    memset(&app, 0, sizeof(app));
+    snprintf(app.name, sizeof(app.name), "test-exec");
+    snprintf(app.script, sizeof(app.script), "%s", script);
+    assert(unit_gen_create_service(&app, err, sizeof(err)) == 0);
+    char *s = unit_gen_snapshot(app.name, SCOPE_USER);
+    assert(s && strstr(s, expected_line));
+    free(s);
+    unit_gen_delete(app.name, SCOPE_USER, NULL, 0);
+}
+
+static void test_commands_and_status(void) {
+    printf("[TEST] Testing command quoting, script resolution and status labels... ");
+    expect_exec("/usr/bin/node /app/x.js", "ExecStart=/usr/bin/node /app/x.js\n");
+    expect_exec("node -e \"f('$X')\"", "ExecStart=/bin/bash -lc \"node -e \\\"f('$$X')\\\"\"\n");
+    expect_exec("date +%d\\n", "ExecStart=/bin/bash -lc \"date +%%d\\\\n\"\n");
+    expect_exec("/bin/a | /bin/b", "ExecStart=/bin/bash -c \"/bin/a | /bin/b\"\n");
+
+    char dir[] = "./fdash_test_XXXXXX"; /* not /tmp: it is often mounted noexec */
+    assert(mkdtemp(dir) != NULL);
+    char file[128], out[256];
+    snprintf(file, sizeof(file), "%s/app.js", dir);
+    FILE *fp = fopen(file, "w");
+    assert(fp != NULL);
+    fclose(fp);
+    assert(unit_gen_resolve_script("app.js --p 1", dir, out, sizeof(out)) == 0 && strcmp(out, "node app.js --p 1") == 0);
+    assert(unit_gen_resolve_script("nope.js", dir, out, sizeof(out)) == 0 && strcmp(out, "nope.js") == 0);
+    assert(unit_gen_resolve_script("node app.js", dir, out, sizeof(out)) == 0 && strcmp(out, "node app.js") == 0);
+    chmod(file, 0755);
+    assert(unit_gen_resolve_script("./app.js", dir, out, sizeof(out)) == 0 && strcmp(out, "./app.js") == 0);
+    assert(unit_gen_resolve_script("app.js", dir, out, sizeof(out)) == 0 && strcmp(out, "node app.js") == 0);
+    assert(unit_gen_resolve_script("app.js", dir, out, 8) != 0);
+    unlink(file);
+    rmdir(dir);
+
+    ProcessInfo p;
+    memset(&p, 0, sizeof(p));
+    snprintf(p.active_state, sizeof(p.active_state), "activating");
+    snprintf(p.sub_state, sizeof(p.sub_state), "auto-restart");
+    p.restart_count = 5;
+    assert(strcmp(app_status_label(&p), "crash-loop") == 0);
+    snprintf(p.active_state, sizeof(p.active_state), "inactive");
+    assert(strcmp(app_status_label(&p), "stopped") == 0);
+    printf("PASS\n");
+}
+
+static void write_file(const char *path, const char *text) {
+    FILE *fp = fopen(path, "w");
+    assert(fp != NULL);
+    fputs(text, fp);
+    fclose(fp);
+}
+
+static void test_watch_and_checksum(void) {
+    printf("[TEST] Testing ignore_watch, change detection and checksums... ");
+    AppService app;
+    memset(&app, 0, sizeof(app));
+    assert(unit_gen_add_ignore(&app, "./data/", 7) == 0);
+    assert(unit_gen_add_ignore(&app, "*.csv", 5) == 0);
+    assert(unit_gen_add_ignore(&app, "", 0) != 0);
+    assert(unit_gen_add_ignore(&app, "a\nb", 3) != 0);
+    assert(strcmp(app.ignore_watch, "data\n*.csv\n") == 0);
+    assert(watch_is_ignored(app.ignore_watch, "src/data"));
+    assert(watch_is_ignored(app.ignore_watch, "x.csv"));
+    assert(watch_is_ignored("src/gen*\n", "src/gen.js") && !watch_is_ignored("src/gen*\n", "lib/gen.js"));
+    assert(watch_is_ignored("", "app.log") && !watch_is_ignored("", "login.js"));
+
+    char dir[] = "./fdash_test_XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+    char js[128], log[128], sub[128], nested[160], hit[256] = "";
+    snprintf(js, sizeof(js), "%s/a.js", dir);
+    snprintf(log, sizeof(log), "%s/a.log", dir);
+    snprintf(sub, sizeof(sub), "%s/data", dir);
+    snprintf(nested, sizeof(nested), "%s/b.js", sub);
+    mkdir(sub, 0755);
+    write_file(log, "x");
+    write_file(nested, "x");
+    assert(!watch_find_change(dir, "data\n", 0, hit, sizeof(hit)));
+    assert(watch_find_change(dir, "", 0, hit, sizeof(hit)) && strcmp(hit, nested) == 0);
+    write_file(js, "abc");
+    assert(watch_find_change(dir, "data\n", 0, hit, sizeof(hit)) && strcmp(hit, js) == 0);
+    assert(!watch_find_change(dir, "", ((int64_t)time(NULL) + 5) * 1000000000, hit, sizeof(hit)));
+
+    assert(updater_verify_sha256(js, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  a.js\n") == 0);
+    assert(updater_verify_sha256(js, "0a7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  a.js\n") != 0);
+    assert(updater_verify_sha256(js, "") != 0);
+    unlink(js); unlink(log); unlink(nested); rmdir(sub); rmdir(dir);
+
+    snprintf(app.name, sizeof(app.name), "test-ignore");
+    snprintf(app.watch, sizeof(app.watch), "/tmp/100%%/x");
+    char err[256], got[MAX_IGNORE_LEN], root[MAX_PATH_LEN];
+    assert(unit_gen_create_path(&app, err, sizeof(err)) == 0);
+    unit_gen_read_ignores(app.name, SCOPE_USER, got, sizeof(got));
+    assert(strcmp(got, app.ignore_watch) == 0);
+    assert(unit_gen_has_watch(app.name, SCOPE_USER, root, sizeof(root)) && strcmp(root, app.watch) == 0);
+    unit_gen_delete(app.name, SCOPE_USER, NULL, 0);
+    printf("PASS\n");
+}
+
 int main(void) {
     printf("--- Running fire-dash Core Tests ---\n");
     test_is_valid_name();
@@ -378,6 +537,9 @@ int main(void) {
     test_marker_clear_and_copy();
     test_recursive_watch();
     test_updater();
+    test_resource_limits();
+    test_commands_and_status();
+    test_watch_and_checksum();
     printf("All fire-dash tests passed successfully!\n");
     return 0;
 }

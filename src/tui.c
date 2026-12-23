@@ -11,8 +11,10 @@
 #include <signal.h>
 #include <sys/ioctl.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <poll.h>
 #include <ctype.h>
+#include <errno.h>
 #include <stdarg.h>
 
 static struct termios orig_termios;
@@ -454,11 +456,15 @@ static void render_dashboard(TUIState *state, ProcessInfo *apps, int app_count) 
     uint64_t total_mem = 0;
     int running_count = 0;
     uint32_t total_restarts = 0;
-    bool any_watch = false;
+    const char *watch_summary = ""; /* failed > active > inactive */
     for (int i = 0; i < app_count; i++) {
         total_mem += apps[i].memory_bytes;
         total_restarts += apps[i].restart_count;
-        if (apps[i].has_watch) any_watch = true;
+        const char *ws = apps[i].watch_state;
+        if (ws[0] && strcmp(watch_summary, "failed") != 0 &&
+            (!watch_summary[0] || strcmp(ws, "failed") == 0 || strcmp(ws, "active") == 0)) {
+            watch_summary = ws;
+        }
         if (strcmp(apps[i].active_state, "active") == 0) {
             running_count++;
         }
@@ -600,26 +606,22 @@ static void render_dashboard(TUIState *state, ProcessInfo *apps, int app_count) 
                 bool is_selected = (state->selected_idx == 0 && state->focus == FOCUS_PROCESSES);
                 char all_status[64];
                 if (running_count > 0) {
-                    snprintf(all_status, sizeof(all_status), "\033[38;5;48;1m● active (%d)\033[0m", running_count);
+                    snprintf(all_status, sizeof(all_status), "\033[38;5;48;1m● active %-3d\033[0m", running_count);
                 } else {
-                    snprintf(all_status, sizeof(all_status), "\033[38;5;244m■ stopped\033[0m");
+                    snprintf(all_status, sizeof(all_status), "\033[38;5;244m■ %-10s\033[0m", "stopped");
                 }
 
                 char count_str[16];
                 snprintf(count_str, sizeof(count_str), "%u", total_restarts);
 
-                char watch_str[32];
-                if (any_watch) {
-                    snprintf(watch_str, sizeof(watch_str), "\033[38;5;51m✓ active\033[0m");
-                } else {
-                    snprintf(watch_str, sizeof(watch_str), "\033[38;5;240m-\033[0m");
-                }
+                char watch_str[64];
+                format_watch_cell(watch_summary, watch_str, sizeof(watch_str));
 
                 if (is_selected) {
-                    sb_printf(&sb, "\033[48;5;236;38;5;214;1m► *    %-18s\033[0m %-12s \033[38;5;220m%-8s\033[0m %-10s %-8s %-12s\033[K\r\n",
+                    sb_printf(&sb, "\033[48;5;236;38;5;214;1m► *    %-18s\033[0m %s \033[38;5;220m%-8s\033[0m %-10s %-8s %s\033[K\r\n",
                               "[ALL APPS]", all_status, "-", total_mem_str, count_str, watch_str);
                 } else {
-                    sb_printf(&sb, "  *    \033[38;5;51;1m%-18s\033[0m %-12s %-8s %-10s %-8s %-12s\033[K\r\n",
+                    sb_printf(&sb, "  *    \033[38;5;51;1m%-18s\033[0m %s %-8s %-10s %-8s %s\033[K\r\n",
                               "[ALL APPS]", all_status, "-", total_mem_str, count_str, watch_str);
                 }
             } else {
@@ -631,13 +633,7 @@ static void render_dashboard(TUIState *state, ProcessInfo *apps, int app_count) 
                 format_mem(p->memory_bytes, mem_str, sizeof(mem_str));
 
                 char status_badge[64];
-                if (strcmp(p->active_state, "active") == 0) {
-                    snprintf(status_badge, sizeof(status_badge), "\033[38;5;48;1m● active\033[0m");
-                } else if (strcmp(p->active_state, "failed") == 0) {
-                    snprintf(status_badge, sizeof(status_badge), "\033[38;5;196;1m▲ failed\033[0m");
-                } else {
-                    snprintf(status_badge, sizeof(status_badge), "\033[38;5;244m■ stopped\033[0m");
-                }
+                format_status_cell(p, status_badge, sizeof(status_badge));
 
                 char pid_str[16];
                 if (p->pid > 0) {
@@ -646,18 +642,14 @@ static void render_dashboard(TUIState *state, ProcessInfo *apps, int app_count) 
                     snprintf(pid_str, sizeof(pid_str), "-");
                 }
 
-                char watch_str[32];
-                if (p->has_watch) {
-                    snprintf(watch_str, sizeof(watch_str), "\033[38;5;51m✓ active\033[0m");
-                } else {
-                    snprintf(watch_str, sizeof(watch_str), "\033[38;5;240m-\033[0m");
-                }
+                char watch_str[64];
+                format_watch_cell(p->watch_state, watch_str, sizeof(watch_str));
 
                 if (is_selected) {
-                    sb_printf(&sb, "\033[48;5;236;38;5;214;1m► %-4d %-18s\033[0m %-12s \033[38;5;220m%-8s\033[0m %-10s %-8u %-12s\033[K\r\n",
+                    sb_printf(&sb, "\033[48;5;236;38;5;214;1m► %-4d %-18s\033[0m %s \033[38;5;220m%-8s\033[0m %-10s %-8u %s\033[K\r\n",
                               app_idx, p->name, status_badge, pid_str, mem_str, p->restart_count, watch_str);
                 } else {
-                    sb_printf(&sb, "  %-4d \033[38;5;253;1m%-18s\033[0m %-12s %-8s %-10s %-8u %-12s\033[K\r\n",
+                    sb_printf(&sb, "  %-4d \033[38;5;253;1m%-18s\033[0m %s %-8s %-10s %-8u %s\033[K\r\n",
                               app_idx, p->name, status_badge, pid_str, mem_str, p->restart_count, watch_str);
                 }
             }
@@ -854,8 +846,11 @@ int tui_run(SystemdScope scope) {
     enable_raw_mode();
     update_window_size(&state);
 
-    /* Check for background update check (cached for 6 hrs) */
-    updater_check_version(state.update_version, sizeof(state.update_version), &state.has_update, false);
+    /* Look for updates in the background (cached for 6 hrs) so a slow network cannot delay startup */
+    pid_t update_pid = 0;
+    if (!updater_read_cache(state.update_version, sizeof(state.update_version), &state.has_update)) {
+        update_pid = updater_refresh_in_background();
+    }
 
     ProcessInfo *apps = NULL;
     int app_count = 0;
@@ -893,6 +888,10 @@ int tui_run(SystemdScope scope) {
         /* Refresh app list & process info every ~1 second */
         if (now - last_systemd_refresh >= 1) {
             last_systemd_refresh = now;
+            if (update_pid > 0 && waitpid(update_pid, NULL, WNOHANG) != 0) {
+                update_pid = 0;
+                updater_read_cache(state.update_version, sizeof(state.update_version), &state.has_update);
+            }
             systemd_free_list(apps, app_count);
             apps = NULL;
             app_count = 0;
@@ -940,10 +939,14 @@ int tui_run(SystemdScope scope) {
 
         /* Wait for input with 100ms timeout for snappy responsiveness */
         int poll_res = poll(&pfd, 1, 100);
-        if (poll_res > 0 && (pfd.revents & POLLIN)) {
+        if (poll_res > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
             needs_render = true;
             char c;
-            if (read(STDIN_FILENO, &c, 1) > 0) {
+            ssize_t got = read(STDIN_FILENO, &c, 1);
+            if (got == 0 || (got < 0 && errno != EINTR && errno != EAGAIN)) {
+                state.should_quit = true; /* the terminal is gone */
+            }
+            if (got > 0) {
                 int total_items = app_count + 1;
                 LogViewer *lv = &state.log_viewer;
 
@@ -1329,47 +1332,53 @@ int tui_run(SystemdScope scope) {
                 } else if (c == 's') {
                     if (state.selected_idx == 0) {
                         set_status(&state, "Starting all %d registered services...", app_count);
+                        int failed = 0;
                         for (int i = 0; i < app_count; i++) {
-                            systemd_start_unit(apps[i].name, scope);
+                            if (systemd_start_unit(apps[i].name, scope) != 0) failed++;
                             systemd_get_unit_status(apps[i].name, scope, &apps[i]);
                         }
-                        set_status(&state, "✔ Started all %d services", app_count);
+                        if (failed) set_status(&state, "✗ Could not start %d of %d services", failed, app_count);
+                        else set_status(&state, "✔ Started all %d services", app_count);
                     } else if (state.selected_idx <= app_count) {
                         const char *name = apps[state.selected_idx - 1].name;
                         set_status(&state, "Starting '%s'...", name);
-                        systemd_start_unit(name, scope);
+                        int res = systemd_start_unit(name, scope);
                         systemd_get_unit_status(name, scope, &apps[state.selected_idx - 1]);
-                        set_status(&state, "✔ Started '%s'", name);
+                        set_status(&state, res == 0 ? "✔ Started '%s'" : "✗ Could not start '%s'", name);
                     }
                 } else if (c == 'x') {
                     if (state.selected_idx == 0) {
                         set_status(&state, "Stopping all %d registered services...", app_count);
+                        int failed = 0;
                         for (int i = 0; i < app_count; i++) {
-                            systemd_stop_unit(apps[i].name, scope);
+                            if (systemd_stop_unit(apps[i].name, scope) != 0) failed++;
                             systemd_get_unit_status(apps[i].name, scope, &apps[i]);
                         }
-                        set_status(&state, "■ Stopped all %d services", app_count);
+                        if (failed) set_status(&state, "✗ Could not stop %d of %d services", failed, app_count);
+                        else set_status(&state, "■ Stopped all %d services", app_count);
                     } else if (state.selected_idx <= app_count) {
                         const char *name = apps[state.selected_idx - 1].name;
                         set_status(&state, "Stopping '%s'...", name);
-                        systemd_stop_unit(name, scope);
+                        int res = systemd_stop_unit(name, scope);
                         systemd_get_unit_status(name, scope, &apps[state.selected_idx - 1]);
-                        set_status(&state, "■ Stopped '%s'", name);
+                        set_status(&state, res == 0 ? "■ Stopped '%s'" : "✗ Could not stop '%s'", name);
                     }
                 } else if (c == 'r') {
                     if (state.selected_idx == 0) {
                         set_status(&state, "Restarting all %d registered services...", app_count);
+                        int failed = 0;
                         for (int i = 0; i < app_count; i++) {
-                            systemd_restart_unit(apps[i].name, scope);
+                            if (systemd_restart_unit(apps[i].name, scope) != 0) failed++;
                             systemd_get_unit_status(apps[i].name, scope, &apps[i]);
                         }
-                        set_status(&state, "⟳ Restarted all %d services", app_count);
+                        if (failed) set_status(&state, "✗ Could not restart %d of %d services", failed, app_count);
+                        else set_status(&state, "⟳ Restarted all %d services", app_count);
                     } else if (state.selected_idx <= app_count) {
                         const char *name = apps[state.selected_idx - 1].name;
                         set_status(&state, "Restarting '%s'...", name);
-                        systemd_restart_unit(name, scope);
+                        int res = systemd_restart_unit(name, scope);
                         systemd_get_unit_status(name, scope, &apps[state.selected_idx - 1]);
-                        set_status(&state, "⟳ Restarted '%s'", name);
+                        set_status(&state, res == 0 ? "⟳ Restarted '%s'" : "✗ Could not restart '%s'", name);
                     }
                 } else if (c == 'd') {
                     if (is_log_mode) {

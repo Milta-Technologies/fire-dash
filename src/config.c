@@ -1,5 +1,6 @@
 #include "config.h"
 #include "cJSON.h"
+#include "unit_gen.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -74,14 +75,6 @@ static int parse_app_item(cJSON *item, SystemdScope default_scope, AppService *a
         return -1;
     }
 
-    const char *script_val = script_item->valuestring;
-    /* If script is not an absolute path, wrap with /bin/bash -lc to support complex commands, NVM, and user environment */
-    if (script_val[0] != '/') {
-        snprintf(app->script, sizeof(app->script), "/bin/bash -lc \"%s\"", script_val);
-    } else {
-        snprintf(app->script, sizeof(app->script), "%s", script_val);
-    }
-
     cJSON *cwd_item = cJSON_GetObjectItemCaseSensitive(item, "cwd");
     if (cwd_item && cJSON_IsString(cwd_item) && cwd_item->valuestring[0]) {
         if (cwd_item->valuestring[0] == '/') {
@@ -94,6 +87,11 @@ static int parse_app_item(cJSON *item, SystemdScope default_scope, AppService *a
                 snprintf(app->cwd, sizeof(app->cwd), "%s", cwd_item->valuestring);
             }
         }
+    }
+
+    if (unit_gen_resolve_script(script_item->valuestring, app->cwd, app->script, sizeof(app->script)) != 0) {
+        if (err_buf) snprintf(err_buf, err_len, "App '%s': command is too long", app->name);
+        return -1;
     }
 
     cJSON *env_item = cJSON_GetObjectItemCaseSensitive(item, "env");
@@ -135,12 +133,76 @@ static int parse_app_item(cJSON *item, SystemdScope default_scope, AppService *a
         }
     }
 
+    cJSON *ignore_item = cJSON_GetObjectItemCaseSensitive(item, "ignore_watch");
+    if (ignore_item) {
+        cJSON *entry = cJSON_IsArray(ignore_item) ? ignore_item->child : ignore_item;
+        for (; entry; entry = cJSON_IsArray(ignore_item) ? entry->next : NULL) {
+            if (!cJSON_IsString(entry) ||
+                unit_gen_add_ignore(app, entry->valuestring, strlen(entry->valuestring)) != 0) {
+                if (err_buf) snprintf(err_buf, err_len, "App '%s': 'ignore_watch' must be a list of names or patterns", app->name);
+                return -1;
+            }
+        }
+    }
+
+    cJSON *user_item = cJSON_GetObjectItemCaseSensitive(item, "user");
+    if (user_item && cJSON_IsString(user_item)) {
+        snprintf(app->user, sizeof(app->user), "%s", user_item->valuestring);
+    }
+
     cJSON *restart_sec_item = cJSON_GetObjectItemCaseSensitive(item, "restart_sec");
     if (!restart_sec_item) {
         restart_sec_item = cJSON_GetObjectItemCaseSensitive(item, "restart_delay");
     }
     if (restart_sec_item && cJSON_IsNumber(restart_sec_item) && restart_sec_item->valueint >= 0) {
         app->restart_sec = restart_sec_item->valueint;
+    }
+
+    cJSON *max_delay_item = cJSON_GetObjectItemCaseSensitive(item, "restart_max_delay");
+    if (max_delay_item) {
+        if (!cJSON_IsNumber(max_delay_item) || max_delay_item->valueint < 0 ||
+            max_delay_item->valueint > MAX_RESTART_SETTING) {
+            if (err_buf) snprintf(err_buf, err_len, "App '%s': 'restart_max_delay' must be a number of seconds", app->name);
+            return -1;
+        }
+        app->restart_max_delay = max_delay_item->valueint;
+    }
+
+    cJSON *max_restarts_item = cJSON_GetObjectItemCaseSensitive(item, "max_restarts");
+    if (max_restarts_item) {
+        if (!cJSON_IsNumber(max_restarts_item) || max_restarts_item->valueint < 0 ||
+            max_restarts_item->valueint > MAX_RESTART_SETTING) {
+            if (err_buf) snprintf(err_buf, err_len, "App '%s': 'max_restarts' must be a number (0 = never give up)", app->name);
+            return -1;
+        }
+        app->max_restarts = max_restarts_item->valueint == 0 ? -1 : max_restarts_item->valueint;
+    }
+
+    cJSON *autorestart_item = cJSON_GetObjectItemCaseSensitive(item, "autorestart");
+    if (autorestart_item) {
+        if (!cJSON_IsBool(autorestart_item)) {
+            if (err_buf) snprintf(err_buf, err_len, "App '%s': 'autorestart' must be true or false", app->name);
+            return -1;
+        }
+        app->no_autorestart = cJSON_IsFalse(autorestart_item);
+    }
+
+    /* max_memory_restart is the pm2 spelling */
+    cJSON *mem_item = cJSON_GetObjectItemCaseSensitive(item, "max_memory");
+    if (!mem_item) {
+        mem_item = cJSON_GetObjectItemCaseSensitive(item, "max_memory_restart");
+    }
+    if (mem_item) {
+        char num[32];
+        const char *mem_val = cJSON_IsString(mem_item) ? mem_item->valuestring : "";
+        if (cJSON_IsNumber(mem_item)) {
+            snprintf(num, sizeof(num), "%.0f", mem_item->valuedouble);
+            mem_val = num;
+        }
+        if (parse_memory_limit(mem_val, app->max_memory, sizeof(app->max_memory)) != 0) {
+            if (err_buf) snprintf(err_buf, err_len, "App '%s': invalid memory limit (use e.g. \"300M\" or \"1G\", minimum 1M)", app->name);
+            return -1;
+        }
     }
 
     cJSON *scope_item = cJSON_GetObjectItemCaseSensitive(item, "scope");

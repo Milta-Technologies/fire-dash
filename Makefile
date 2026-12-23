@@ -15,6 +15,7 @@ SRC = src/cJSON.c \
       src/dbus_systemd.c \
       src/log_viewer.c \
       src/updater.c \
+      src/watch.c \
       src/tui.c \
       src/main.c
 
@@ -25,7 +26,7 @@ TEST_TARGET = bin/test_core
 PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
 
-.PHONY: all clean install uninstall debug test
+.PHONY: all clean install uninstall debug test integration
 
 all: $(TARGET)
 
@@ -37,7 +38,11 @@ $(TARGET): $(OBJ)
 test: $(TEST_TARGET)
 	@./$(TEST_TARGET)
 
-$(TEST_TARGET): tests/test_core.o src/cJSON.o src/config.o src/unit_gen.o src/log_viewer.o src/updater.o
+# Runs fdash against real systemd in throwaway Docker containers
+integration:
+	./tests/integration/run.sh
+
+$(TEST_TARGET): tests/test_core.o src/cJSON.o src/config.o src/unit_gen.o src/log_viewer.o src/updater.o src/watch.o src/dbus_systemd.o
 	@mkdir -p bin
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
