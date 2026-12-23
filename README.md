@@ -93,7 +93,7 @@ Requirements: Standard C compiler (`gcc` or `clang`), `make`, and `systemd`. Opt
 
 ### 1. Starting an App
 ```bash
-# Start a script with auto-derived name
+# Start a script with auto-derived name (.js, .py and .sh files get node, python3 and bash)
 fdash start app.js
 
 # Custom name and working directory
@@ -106,6 +106,8 @@ fdash start "python3 bot.py" --name discord-bot --watch ./src
 sudo fdash start "node prod.js" --name prod-api --system
 ```
 
+Commands run exactly as they would in your shell, including quotes, `$VARS` and pipes. After starting, `fdash` watches the app for two seconds. If it dies, you get its exit code and last output, and `fdash` exits with status 1. `fdash restart` does the same.
+
 ### 2. Multi-App Config (`fire.config.json`)
 Create a `fire.config.json` in your project root:
 ```json
@@ -113,14 +115,15 @@ Create a `fire.config.json` in your project root:
   "apps": [
     {
       "name": "api-service",
-      "script": "npm run build && npm start",
+      "script": "npm start",
       "cwd": "./server",
       "env": {
         "NODE_ENV": "production",
         "PORT": "3000"
       },
       "watch": "./server/src",
-      "restart_sec": 2
+      "restart_sec": 2,
+      "max_memory": "500M"
     },
     {
       "name": "worker-queue",
@@ -132,12 +135,25 @@ Create a `fire.config.json` in your project root:
 }
 ```
 
+Build before starting (`npm run build && fdash start`), not inside `script`: anything in `script` runs again on every restart.
+
+#### Protecting your server
+| Config key | CLI flag | Default | What it does |
+|---|---|---|---|
+| `max_memory` (or `max_memory_restart`) | `--max-memory 500M` | no limit | Hard limit including child processes. The app is killed and restarted above it. Needs cgroup v2. |
+| `max_restarts` | `--max-restarts 30` | `30` | Give up and show `failed` if the app keeps dying within about 30 seconds of starting. `0` = never give up. |
+| `autorestart` | `--no-autorestart` | `true` | Set to `false` for scripts that should run once. |
+| `restart_max_delay` | `--restart-max-delay 60` | off | Grow the delay between restarts up to this many seconds. Needs systemd 254+, ignored on older versions. |
+
+`fdash start` or `fdash restart` gives an app that was stopped by `max_restarts` a fresh set of attempts.
+
 Start all apps at once:
 ```bash
 fdash start
 # or specify file:
 fdash start fire.config.json
 ```
+Run it again after editing the config: running apps whose settings changed are restarted, the others are left alone.
 
 ### 3. Process Control
 ```bash
@@ -160,6 +176,11 @@ fdash delete all
 fdash list
 fdash ls
 
+# Status: active, starting, restarting (just died, trying again), crash-loop (keeps dying),
+#         failed (gave up), stopping, stopped
+# Watch:  active, failed (stopped by systemd, usually because the app writes into the
+#         watched folder), off
+
 # Stream logs in terminal
 fdash logs api-service -f
 fdash logs -n 100
@@ -170,6 +191,8 @@ fdash logs -n 100
 fdash save
 ```
 Enables all currently registered `fire-*` units with systemd so they boot automatically on system restart.
+
+In user scope, systemd stops your apps when you log out unless *lingering* is on. `fdash save` turns it on, or prints the `sudo loginctl enable-linger <user>` command to run if it isn't allowed to.
 
 ### 6. In-App Updates & Upgrades
 ```bash

@@ -10,6 +10,7 @@
       },
       "watch": "./server/src",
       "restart_sec": 2,
+      "max_memory": "500M",
       "scope": "user"
     },
     {

@@ -367,6 +367,111 @@ static void test_updater(void) {
     printf("PASS\n");
 }
 
+static void test_resource_limits(void) {
+    printf("[TEST] Testing restart limits, memory limits and change detection... ");
+    char mem[32];
+    assert(parse_memory_limit("300M", mem, sizeof(mem)) == 0 && strcmp(mem, "314572800") == 0);
+    assert(parse_memory_limit("1.5gb", mem, sizeof(mem)) == 0 && strcmp(mem, "1610612736") == 0);
+    assert(parse_memory_limit("2097152", mem, sizeof(mem)) == 0 && strcmp(mem, "2097152") == 0);
+    assert(parse_memory_limit("300", mem, sizeof(mem)) != 0);
+    assert(parse_memory_limit("300X", mem, sizeof(mem)) != 0);
+    assert(parse_memory_limit("-5G", mem, sizeof(mem)) != 0);
+    assert(parse_memory_limit("", mem, sizeof(mem)) != 0);
+
+    AppService app;
+    char err[256];
+    memset(&app, 0, sizeof(app));
+    snprintf(app.name, sizeof(app.name), "test-limits");
+    snprintf(app.script, sizeof(app.script), "/bin/sleep 1");
+    app.env_count = 1;
+    snprintf(app.envs[0].key, sizeof(app.envs[0].key), "K");
+    snprintf(app.envs[0].value, sizeof(app.envs[0].value), "v1");
+
+    /* Defaults: 30 restarts, no memory limit */
+    assert(unit_gen_create_service(&app, err, sizeof(err)) == 0);
+    char *a = unit_gen_snapshot(app.name, SCOPE_USER);
+    assert(a && strstr(a, "StartLimitBurst=31\n") && strstr(a, "StartLimitIntervalSec=992\n"));
+    assert(strstr(a, "Restart=always\n") && !strstr(a, "MemoryMax=") && !strstr(a, "RestartSteps="));
+    assert(strstr(a, "K=\"v1\"\n"));
+
+    /* Same input gives the same snapshot; an env-only change is detected */
+    assert(unit_gen_create_service(&app, err, sizeof(err)) == 0);
+    char *b = unit_gen_snapshot(app.name, SCOPE_USER);
+    assert(b && strcmp(a, b) == 0);
+    free(b);
+    snprintf(app.envs[0].value, sizeof(app.envs[0].value), "v2");
+    assert(unit_gen_create_service(&app, err, sizeof(err)) == 0);
+    b = unit_gen_snapshot(app.name, SCOPE_USER);
+    assert(b && strcmp(a, b) != 0);
+    free(a);
+    free(b);
+
+    /* Everything overridden, and removing env drops the secrets file */
+    app.env_count = 0;
+    app.max_restarts = -1;
+    app.no_autorestart = true;
+    app.restart_max_delay = 60;
+    snprintf(app.max_memory, sizeof(app.max_memory), "314572800");
+    assert(unit_gen_create_service(&app, err, sizeof(err)) == 0);
+    a = unit_gen_snapshot(app.name, SCOPE_USER);
+    assert(a && strstr(a, "StartLimitIntervalSec=0\n") && strstr(a, "Restart=no\n"));
+    assert(strstr(a, "RestartMaxDelaySec=60\n") && strstr(a, "MemoryMax=314572800\n"));
+    assert(!strstr(a, "K=v"));
+    free(a);
+
+    unit_gen_delete(app.name, SCOPE_USER, NULL, 0);
+    assert(unit_gen_snapshot(app.name, SCOPE_USER) == NULL);
+    printf("PASS\n");
+}
+
+static void expect_exec(const char *script, const char *expected_line) {
+    AppService app;
+    char err[256];
+    memset(&app, 0, sizeof(app));
+    snprintf(app.name, sizeof(app.name), "test-exec");
+    snprintf(app.script, sizeof(app.script), "%s", script);
+    assert(unit_gen_create_service(&app, err, sizeof(err)) == 0);
+    char *s = unit_gen_snapshot(app.name, SCOPE_USER);
+    assert(s && strstr(s, expected_line));
+    free(s);
+    unit_gen_delete(app.name, SCOPE_USER, NULL, 0);
+}
+
+static void test_commands_and_status(void) {
+    printf("[TEST] Testing command quoting, script resolution and status labels... ");
+    expect_exec("/usr/bin/node /app/x.js", "ExecStart=/usr/bin/node /app/x.js\n");
+    expect_exec("node -e \"f('$X')\"", "ExecStart=/bin/bash -lc \"node -e \\\"f('$$X')\\\"\"\n");
+    expect_exec("date +%d\\n", "ExecStart=/bin/bash -lc \"date +%%d\\\\n\"\n");
+    expect_exec("/bin/a | /bin/b", "ExecStart=/bin/bash -c \"/bin/a | /bin/b\"\n");
+
+    char dir[] = "./fdash_test_XXXXXX"; /* not /tmp: it is often mounted noexec */
+    assert(mkdtemp(dir) != NULL);
+    char file[128], out[256];
+    snprintf(file, sizeof(file), "%s/app.js", dir);
+    FILE *fp = fopen(file, "w");
+    assert(fp != NULL);
+    fclose(fp);
+    assert(unit_gen_resolve_script("app.js --p 1", dir, out, sizeof(out)) == 0 && strcmp(out, "node app.js --p 1") == 0);
+    assert(unit_gen_resolve_script("nope.js", dir, out, sizeof(out)) == 0 && strcmp(out, "nope.js") == 0);
+    assert(unit_gen_resolve_script("node app.js", dir, out, sizeof(out)) == 0 && strcmp(out, "node app.js") == 0);
+    chmod(file, 0755);
+    assert(unit_gen_resolve_script("./app.js", dir, out, sizeof(out)) == 0 && strcmp(out, "./app.js") == 0);
+    assert(unit_gen_resolve_script("app.js", dir, out, sizeof(out)) == 0 && strcmp(out, "node app.js") == 0);
+    assert(unit_gen_resolve_script("app.js", dir, out, 8) != 0);
+    unlink(file);
+    rmdir(dir);
+
+    ProcessInfo p;
+    memset(&p, 0, sizeof(p));
+    snprintf(p.active_state, sizeof(p.active_state), "activating");
+    snprintf(p.sub_state, sizeof(p.sub_state), "auto-restart");
+    p.restart_count = 5;
+    assert(strcmp(app_status_label(&p), "crash-loop") == 0);
+    snprintf(p.active_state, sizeof(p.active_state), "inactive");
+    assert(strcmp(app_status_label(&p), "stopped") == 0);
+    printf("PASS\n");
+}
+
 int main(void) {
     printf("--- Running fire-dash Core Tests ---\n");
     test_is_valid_name();
@@ -378,6 +483,8 @@ int main(void) {
     test_marker_clear_and_copy();
     test_recursive_watch();
     test_updater();
+    test_resource_limits();
+    test_commands_and_status();
     printf("All fire-dash tests passed successfully!\n");
     return 0;
 }
