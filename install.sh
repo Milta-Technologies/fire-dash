@@ -66,7 +66,7 @@ fi
 # Clean up version string
 VERSION="${VERSION#v}"
 if [ -z "${VERSION}" ]; then
-    VERSION="1.1.0"
+    VERSION="1.1.3"
 fi
 
 echo -e "Target version:    ${COLOR_CYAN}v${VERSION}${COLOR_RESET}"

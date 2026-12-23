@@ -25,7 +25,7 @@
 Running `fdash` without arguments (or typing `fdash monit`) opens the split-pane dashboard:
 
 ```text
-🔥 fdash v1.1.0  │  Scope: USER (~/.config)  │  Online: 3/3  │  RAM: 142.4 MB          00:15:32
+🔥 fdash v1.1.3  │  Scope: USER (~/.config)  │  Online: 3/3  │  RAM: 142.4 MB          00:15:32
 ───────────────────────────────────────────────────────────────────────────────────────────────────
   ID   NAME               STATUS       PID      MEMORY     RESTARTS WATCH       
   ──── ────────────────── ──────────── ──────── ────────── ──────── ────────────
@@ -205,7 +205,7 @@ fdash update
 fdash upgrade
 
 # Pin or install an explicit version
-fdash update 1.1.0
+fdash update 1.1.3
 ```
 Every update is checked against its published SHA-256 checksum before it is installed.
 
